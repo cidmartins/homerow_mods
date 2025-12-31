@@ -4,7 +4,7 @@
 SendMode "Input"
 
 ; ============================================================
-; Home Row Mods (ZMK-ish, “balanced” + hold-trigger-on-release)
+; Home Row Mods (ZMK-ish: balanced + hold-trigger-on-release)
 ;
 ; Corne mapping:
 ;   A hold=LWin   tap=A
@@ -16,42 +16,39 @@ SendMode "Input"
 ;   L hold=RAlt   tap=L
 ;   SC027 (US ;) / (ABNT2 Ç) hold=LWin  tap=that key
 ;
-; Fix included:
-;   If a non-modtap key was pressed BEFORE a modtap went down, but released AFTER,
-;   we may intercept only the key-up. We now send "{key up}" (not an extra tap).
+; Key idea:
+; - If ANY modtap is UNDECIDED, EVERYTHING after it is queued (FIFO),
+;   including forced-tap home-row keys, so order is preserved.
 ; ============================================================
 
 ; ---------- User settings ----------
 global Enabled := true
 
-global RequirePriorIdleMs := 150
-global QuickTapMs := 175
+global RequirePriorIdleMs := 150   ; require-prior-idle-ms (counts any key down)
+global QuickTapMs := 175           ; quick-tap-ms
 
 global TappingTermDefault := 300
 global TappingTermFast := 200
 
-; Timeout hold (tapping-term expires => unresolved modtap becomes hold)
-global TimeoutHold_ShiftCtrl := true
-global TimeoutHold_WinAlt := false
-
 ; Toggle on/off
 F12::ToggleEnabled()
-
-; Optional: show vk/sc for next key
 ^!F12::ShowNextKeyInfo()
 
 ; ---------- Internal state ----------
-global ModTapCfg := Map()      ; keyId -> { keyId, mod, tapping, allowTimeoutHold }
-global ModTapState := Map()    ; keyId -> { down, status, passThrough, downTick, lastReleaseTick, timerFn }
+global ModTapCfg := Map()      ; keyId -> { keyId, mod, tapping }
+global ModTapState := Map()    ; keyId -> { down, status, passThrough, downTick, lastReleaseTick }
 
-global EventQueue := []        ; queued events while any modtap undecided: [{key,type,snap}]
+; FIFO events while blocked by undecided modtap(s)
+; event = { key, type: "down"/"up"/"tap", snap: [modtapKeys...] }
+global EventQueue := []
+
 ; SentDown map values:
-;   1 = we already sent "{key down}"
-;   2 = we intercepted/queued the key-down but have NOT sent it yet
-global SentDown := Map()       ; key -> 1 or 2
+;   1 = we already sent "{key down}" to Windows
+;   2 = key down was queued (not sent yet)
+global SentDown := Map()
 
-global KeyDownTick := Map()    ; key -> tickcount (for keys we intercept)
-global LastPlainKeyDownTick := 0
+global KeyDownTick := Map()    ; key -> tickcount (for keys we intercept on down)
+global LastKeyDownTick := 0    ; for require-prior-idle (any key)
 
 Init()
 
@@ -67,57 +64,47 @@ Init() {
     AddModTap("SC027", "LWin",   TappingTermDefault) ; ; (US) / Ç (ABNT2)
 
     InstallHotkeys()
-    OnExit((*) => EmergencyReleaseAllMods())
+    OnExit((*) => EmergencyReleaseAll())
 }
 
 AddModTap(keyId, modName, tappingTermMs) {
     global ModTapCfg, ModTapState
-    allowTimeout := false
-
-    if (modName = "LShift" || modName = "RShift" || modName = "LCtrl" || modName = "RCtrl")
-        allowTimeout := TimeoutHold_ShiftCtrl
-    else if (modName = "LAlt" || modName = "RAlt" || modName = "LWin" || modName = "RWin")
-        allowTimeout := TimeoutHold_WinAlt
-
-    ModTapCfg.Set(keyId, { keyId: keyId, mod: modName, tapping: tappingTermMs, allowTimeoutHold: allowTimeout })
+    ModTapCfg.Set(keyId, { keyId: keyId, mod: modName, tapping: tappingTermMs })
     ModTapState.Set(keyId, {
         down: false,
         status: "idle",          ; idle | undecided | hold
-        passThrough: false,      ; forced tap passthrough
+        passThrough: false,      ; forced tap (normal key behavior)
         downTick: 0,
-        lastReleaseTick: 0,
-        timerFn: 0
+        lastReleaseTick: 0
     })
 }
 
 InstallHotkeys() {
     global ModTapCfg
 
-    ; Modtap key down/up
+    ; Modtap key down/up always active
     for keyId, cfg in ModTapCfg {
         Hotkey("*" keyId,       ModTap_Down.Bind(keyId))
         Hotkey("*" keyId " up", ModTap_Up.Bind(keyId))
     }
 
+    ; Other keys are hooked ONLY while any modtap is physically down
     otherKeys := []
 
-    ; letters except a s d f j k l (those are modtap scancodes)
+    ; letters except those home-row modtap letters (handled as scancodes above)
     for ch in StrSplit("abcdefghijklmnopqrstuvwxyz") {
         if (ch = "a" || ch = "s" || ch = "d" || ch = "f" || ch = "j" || ch = "k" || ch = "l")
             continue
         otherKeys.Push(ch)
     }
 
-    ; digits
     for d in StrSplit("0123456789")
         otherKeys.Push(d)
 
-    ; common keys
     otherKeys.Push("Space"), otherKeys.Push("Enter"), otherKeys.Push("Tab"), otherKeys.Push("Backspace"), otherKeys.Push("Escape")
     otherKeys.Push("Delete"), otherKeys.Push("Home"), otherKeys.Push("End"), otherKeys.Push("PgUp"), otherKeys.Push("PgDn")
     otherKeys.Push("Up"), otherKeys.Push("Down"), otherKeys.Push("Left"), otherKeys.Push("Right")
 
-    ; function keys
     Loop 12
         otherKeys.Push("F" A_Index)
 
@@ -134,165 +121,244 @@ InstallHotkeys() {
 }
 
 ; =========================
-;  ModTap handlers
+;  Core helpers
 ; =========================
-ModTap_Down(keyId, *) {
-    global Enabled, ModTapState, ModTapCfg, QuickTapMs, RequirePriorIdleMs, LastPlainKeyDownTick, KeyDownTick
-
-    KeyDownTick.Set(keyId, A_TickCount)
-
-    state := ModTapState.Get(keyId)
-    cfg := ModTapCfg.Get(keyId)
-
-    if !Enabled {
-        Send "{Blind}{" keyId " down}"
-        state.down := true, state.passThrough := true, state.status := "idle"
-        return
-    }
-
-    state.down := true
-    state.status := "undecided"
-    state.passThrough := false
-    state.downTick := A_TickCount
-
-    forcedTap := false
-    if (A_TickCount - state.lastReleaseTick) <= QuickTapMs
-        forcedTap := true
-    if !forcedTap && (A_TickCount - LastPlainKeyDownTick) <= RequirePriorIdleMs
-        forcedTap := true
-
-    if forcedTap {
-        state.passThrough := true
-        state.status := "idle"
-        Send "{Blind}{" keyId " down}"
-        return
-    }
-
-    if cfg.allowTimeoutHold {
-        state.timerFn := MT_Timeout.Bind(keyId)
-        SetTimer(state.timerFn, -cfg.tapping)
-    } else {
-        state.timerFn := 0
-    }
-}
-
-ModTap_Up(keyId, *) {
-    global Enabled, ModTapState, ModTapCfg
-
-    state := ModTapState.Get(keyId)
-    cfg := ModTapCfg.Get(keyId)
-
-    if state.timerFn {
-        SetTimer(state.timerFn, 0)
-        state.timerFn := 0
-    }
-
-    OnAnyKeyUp(keyId)
-
-    if !Enabled {
-        Send "{Blind}{" keyId " up}"
-        state.down := false, state.passThrough := false
-        return
-    }
-
-    if state.passThrough {
-        Send "{Blind}{" keyId " up}"
-        state.down := false
-        state.passThrough := false
-        state.lastReleaseTick := A_TickCount
-        FlushQueue()
-        return
-    }
-
-    if (state.status = "hold") {
-        Send "{Blind}{" cfg.mod " up}"
-        state.down := false
-        state.status := "idle"
-        state.lastReleaseTick := A_TickCount
-        FlushQueue()
-        return
-    }
-
-    state.down := false
-    state.status := "idle"
-    state.lastReleaseTick := A_TickCount
-
-    Send "{Blind}{" keyId "}"
-    FlushQueue()
-}
-
-MT_Timeout(keyId) {
-    global ModTapState, ModTapCfg
-
-    if !ModTapState.Has(keyId)
-        return
-
-    state := ModTapState.Get(keyId)
-    if !state.down || state.status != "undecided" || state.passThrough
-        return
-
-    cfg := ModTapCfg.Get(keyId)
-    if !cfg.allowTimeoutHold
-        return
-
-    ResolveHold(keyId)
-    FlushQueue()
-}
-
-ResolveHold(keyId) {
-    global ModTapState, ModTapCfg
-
-    state := ModTapState.Get(keyId)
-    if (state.status = "hold")
-        return
-
-    state.status := "hold"
-    cfg := ModTapCfg.Get(keyId)
-    Send "{Blind}{" cfg.mod " down}"
-}
-
 AnyModTapPhysDown() {
     global ModTapState
-    for _, state in ModTapState
-        if state.down
+    for _, st in ModTapState
+        if st.down
             return true
     return false
 }
 
-GetUndecidedSnapshot() {
+GetUndecidedSnapshot(excludeKeyId := "") {
     global ModTapState
     snap := []
-    for keyId, state in ModTapState
-        if state.down && state.status = "undecided" && !state.passThrough
+    for keyId, st in ModTapState {
+        if (excludeKeyId != "" && keyId = excludeKeyId)
+            continue
+        if st.down && st.status = "undecided" && !st.passThrough
             snap.Push(keyId)
+    }
     return snap
 }
 
 AllResolved(snapshot) {
     global ModTapState
-    for _, mtKey in snapshot {
-        state := ModTapState.Get(mtKey)
-        if state.down && state.status = "undecided" && !state.passThrough
+    for _, k in snapshot {
+        st := ModTapState.Get(k)
+        if st.down && st.status = "undecided" && !st.passThrough
             return false
     }
     return true
+}
+
+QueueEvent(key, type, snap) {
+    global EventQueue
+    EventQueue.Push({ key: key, type: type, snap: snap })
+}
+
+FlushQueue() {
+    global EventQueue, SentDown
+    while EventQueue.Length > 0 {
+        ev := EventQueue[1]
+        if (ev.snap.Length > 0 && !AllResolved(ev.snap))
+            break
+
+        if (ev.type = "tap") {
+            Send "{Blind}{" ev.key "}"
+        } else if (ev.type = "down") {
+            Send "{Blind}{" ev.key " down}"
+            SentDown.Set(ev.key, 1)
+        } else if (ev.type = "up") {
+            Send "{Blind}{" ev.key " up}"
+            if SentDown.Has(ev.key)
+                SentDown.Delete(ev.key)
+        }
+
+        EventQueue.RemoveAt(1)
+    }
+}
+
+ResolveHold(modtapKeyId) {
+    global ModTapCfg, ModTapState
+    st := ModTapState.Get(modtapKeyId)
+    if (st.status = "hold")
+        return
+    st.status := "hold"
+    cfg := ModTapCfg.Get(modtapKeyId)
+    Send "{Blind}{" cfg.mod " down}"
+}
+
+OnAnyKeyUp(releasedKey) {
+    global ModTapState, KeyDownTick
+    if !KeyDownTick.Has(releasedKey)
+        return
+    releasedDownTick := KeyDownTick.Get(releasedKey)
+
+    ; balanced-ish: if another key was pressed after modtap down and is now released,
+    ; we decide the modtap as HOLD.
+    for mtKey, st in ModTapState {
+        if !st.down || st.status != "undecided" || st.passThrough
+            continue
+        if (releasedDownTick > st.downTick) {
+            ResolveHold(mtKey)
+        }
+    }
+}
+
+; =========================
+;  ModTap handlers
+; =========================
+ModTap_Down(keyId, *) {
+    global Enabled, ModTapState, ModTapCfg, QuickTapMs, RequirePriorIdleMs, KeyDownTick, LastKeyDownTick
+    global SentDown
+
+    now := A_TickCount
+    KeyDownTick.Set(keyId, now)
+
+    st := ModTapState.Get(keyId)
+    cfg := ModTapCfg.Get(keyId)
+
+    blockers := GetUndecidedSnapshot() ; other undecided modtaps pressed earlier
+
+    st.down := true
+    st.downTick := now
+
+    if (LastKeyDownTick != 0 && (now - LastKeyDownTick) <= RequirePriorIdleMs)
+        forcedIdleTap := true
+    else
+        forcedIdleTap := false
+
+    ; update last keydown (any key) right away
+    LastKeyDownTick := now
+
+    if !Enabled {
+        ; behave like a normal key
+        Send "{Blind}{" keyId " down}"
+        SentDown.Set(keyId, 1)
+        st.passThrough := true
+        st.status := "idle"
+        return
+    }
+
+    ; quick-tap forces tap
+    forcedQuickTap := ((now - st.lastReleaseTick) <= QuickTapMs)
+
+    if (forcedIdleTap || forcedQuickTap) {
+        ; forced TAP, but if there is an earlier undecided modtap, we must queue
+        st.passThrough := true
+        st.status := "idle"
+
+        if (blockers.Length > 0) {
+            SentDown.Set(keyId, 2)
+            QueueEvent(keyId, "down", blockers)
+            return
+        }
+
+        Send "{Blind}{" keyId " down}"
+        SentDown.Set(keyId, 1)
+        return
+    }
+
+    ; normal undecided modtap
+    st.passThrough := false
+    st.status := "undecided"
+}
+
+ModTap_Up(keyId, *) {
+    global Enabled, ModTapState, ModTapCfg, SentDown
+
+    st := ModTapState.Get(keyId)
+    cfg := ModTapCfg.Get(keyId)
+
+    ; allow other modtaps to decide HOLD on this release
+    OnAnyKeyUp(keyId)
+
+    if !Enabled {
+        Send "{Blind}{" keyId " up}"
+        if SentDown.Has(keyId)
+            SentDown.Delete(keyId)
+        st.down := false
+        st.passThrough := false
+        return
+    }
+
+    ; PASS-THROUGH (forced tap behavior)
+    if st.passThrough {
+        st.down := false
+        st.lastReleaseTick := A_TickCount
+
+        if !SentDown.Has(keyId) {
+            ; We didn't intercept down (rare). Still release.
+            Send "{Blind}{" keyId " up}"
+            FlushQueue()
+            return
+        }
+
+        state := SentDown.Get(keyId)
+        if (state = 1) {
+            Send "{Blind}{" keyId " up}"
+            SentDown.Delete(keyId)
+            FlushQueue()
+            return
+        }
+
+        ; state = 2 => down is queued, so queue the up too
+        blockers := GetUndecidedSnapshot()
+        QueueEvent(keyId, "up", blockers)
+        FlushQueue()
+        return
+    }
+
+    ; HOLD
+    if (st.status = "hold") {
+        Send "{Blind}{" cfg.mod " up}"
+        st.down := false
+        st.status := "idle"
+        st.lastReleaseTick := A_TickCount
+        FlushQueue()
+        return
+    }
+
+    ; TAP (undecided -> tap)
+    st.down := false
+    st.status := "idle"
+    st.lastReleaseTick := A_TickCount
+
+    blockers := GetUndecidedSnapshot()  ; if there is still an earlier undecided modtap, queue this tap
+    if (blockers.Length > 0) {
+        QueueEvent(keyId, "tap", blockers)
+        FlushQueue()
+        return
+    }
+
+    ; no blockers => emit tap now, then flush queued keys behind it
+    Send "{Blind}{" keyId "}"
+    FlushQueue()
 }
 
 ; =========================
 ;  Other key handlers
 ; =========================
 Other_Down(k, *) {
-    global KeyDownTick, LastPlainKeyDownTick, EventQueue, SentDown
+    global Enabled, KeyDownTick, LastKeyDownTick, RequirePriorIdleMs
+    global SentDown
 
-    KeyDownTick.Set(k, A_TickCount)
-    if !IsModifierLike(k)
-        LastPlainKeyDownTick := A_TickCount
+    now := A_TickCount
+    KeyDownTick.Set(k, now)
+    LastKeyDownTick := now
 
-    snap := GetUndecidedSnapshot()
-    if snap.Length > 0 {
-        ; we "own" this keydown, but we delay sending until modtap resolves
-        SentDown.Set(k, 2) ; queued-down
-        EventQueue.Push({ key: k, type: "down", snap: snap })
+    if !Enabled {
+        Send "{Blind}{" k " down}"
+        SentDown.Set(k, 1)
+        return
+    }
+
+    blockers := GetUndecidedSnapshot()
+    if (blockers.Length > 0) {
+        SentDown.Set(k, 2)
+        QueueEvent(k, "down", blockers)
         return
     }
 
@@ -301,12 +367,20 @@ Other_Down(k, *) {
 }
 
 Other_Up(k, *) {
-    global SentDown, EventQueue
+    global Enabled, SentDown
 
     OnAnyKeyUp(k)
 
-    ; If we never intercepted the DOWN of this key, do NOT generate a tap.
-    ; Just send the UP so Windows can release the key normally.
+    if !Enabled {
+        Send "{Blind}{" k " up}"
+        if SentDown.Has(k)
+            SentDown.Delete(k)
+        FlushQueue()
+        return
+    }
+
+    ; If we never intercepted DOWN, do NOT create a tap.
+    ; Just send UP to release the key cleanly.
     if !SentDown.Has(k) {
         Send "{Blind}{" k " up}"
         FlushQueue()
@@ -314,8 +388,6 @@ Other_Up(k, *) {
     }
 
     state := SentDown.Get(k)
-
-    ; If the DOWN was already sent, send UP immediately
     if (state = 1) {
         Send "{Blind}{" k " up}"
         SentDown.Delete(k)
@@ -323,99 +395,40 @@ Other_Up(k, *) {
         return
     }
 
-    ; state = 2 means the down is queued (not sent yet) => queue the up too
-    snap := GetUndecidedSnapshot()
-    if snap.Length > 0 {
-        EventQueue.Push({ key: k, type: "up", snap: snap })
-        FlushQueue()
-        return
-    }
-
-    ; If no undecided modtaps now, flush will send queued down then queued up.
-    EventQueue.Push({ key: k, type: "up", snap: [] })
+    ; state = 2 => down is queued, so queue up as well
+    blockers := GetUndecidedSnapshot()
+    QueueEvent(k, "up", blockers)
     FlushQueue()
 }
 
-OnAnyKeyUp(releasedKey) {
-    global ModTapState, KeyDownTick
-    if !KeyDownTick.Has(releasedKey)
-        return
-
-    releasedDownTick := KeyDownTick.Get(releasedKey)
-
-    for mtKey, state in ModTapState {
-        if !state.down || state.status != "undecided" || state.passThrough
-            continue
-        if (releasedDownTick > state.downTick)
-            ResolveHold(mtKey)
-    }
-}
-
-FlushQueue() {
-    global EventQueue, SentDown
-
-    while EventQueue.Length > 0 {
-        ev := EventQueue[1]
-
-        ; If this event had a snapshot, wait until those modtaps are resolved.
-        if (ev.HasProp("snap") && ev.snap.Length > 0 && !AllResolved(ev.snap))
-            break
-
-        if (ev.type = "down") {
-            Send "{Blind}{" ev.key " down}"
-            SentDown.Set(ev.key, 1)
-        } else {
-            ; up
-            if SentDown.Has(ev.key) && SentDown.Get(ev.key) = 1 {
-                Send "{Blind}{" ev.key " up}"
-                SentDown.Delete(ev.key)
-            } else {
-                ; If we get here, something is inconsistent; safest is to ensure key is up.
-                Send "{Blind}{" ev.key " up}"
-                if SentDown.Has(ev.key)
-                    SentDown.Delete(ev.key)
-            }
-        }
-
-        EventQueue.RemoveAt(1)
-    }
-}
-
-IsModifierLike(k) {
-    return (k = "LShift" || k = "RShift" || k = "LCtrl" || k = "RCtrl"
-        || k = "LAlt" || k = "RAlt" || k = "LWin" || k = "RWin")
-}
-
+; =========================
+;  Toggle / Emergency
+; =========================
 ToggleEnabled() {
     global Enabled
     Enabled := !Enabled
     if !Enabled
-        EmergencyReleaseAllMods()
+        EmergencyReleaseAll()
 
     ToolTip(Enabled ? "HomeRowMods: ON" : "HomeRowMods: OFF")
     SetTimer(() => ToolTip(), -800)
 }
 
-EmergencyReleaseAllMods() {
+EmergencyReleaseAll() {
     global ModTapCfg, ModTapState, SentDown, EventQueue
 
-    ; release any held mods
+    ; release held mods
     for keyId, cfg in ModTapCfg {
-        state := ModTapState.Get(keyId)
-        if (state.status = "hold") {
+        st := ModTapState.Get(keyId)
+        if (st.status = "hold") {
             Send "{Blind}{" cfg.mod " up}"
-            state.status := "idle"
+            st.status := "idle"
         }
-        state.down := false
-        state.passThrough := false
-
-        if state.timerFn {
-            SetTimer(state.timerFn, 0)
-            state.timerFn := 0
-        }
+        st.down := false
+        st.passThrough := false
     }
 
-    ; release any keys we sent down
+    ; release any keys we might have left down
     for k, v in SentDown {
         Send "{Blind}{" k " up}"
     }
@@ -428,8 +441,6 @@ ShowNextKeyInfo() {
     ih.KeyOpt("{All}", "E")
     ih.Start()
     ih.Wait()
-    vk := ih.EndVK
-    sc := ih.EndSC
-    ToolTip("vk: " vk "  sc: " sc)
+    ToolTip("vk: " ih.EndVK "  sc: " ih.EndSC)
     SetTimer(() => ToolTip(), -1500)
 }
